@@ -1,0 +1,81 @@
+name: Build Vnotebooth Native APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      orientation:
+        description: "Orientasi layar APK"
+        required: true
+        type: choice
+        options:
+          - auto
+          - portrait
+          - landscape
+        default: portrait
+
+jobs:
+  build-native-apk:
+    runs-on: ubuntu-latest
+    env:
+      ORIENTATION: ${{ inputs.orientation }}
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Atur orientasi & ikon kustom (jika ada)
+        run: |
+          if [ "$ORIENTATION" = "landscape" ]; then
+            sed -i 's/android:screenOrientation="[^"]*"/android:screenOrientation="sensorLandscape"/g' app/src/main/AndroidManifest.xml
+          elif [ "$ORIENTATION" = "portrait" ]; then
+            sed -i 's/android:screenOrientation="[^"]*"/android:screenOrientation="portrait"/g' app/src/main/AndroidManifest.xml
+          else
+            sed -i 's/android:screenOrientation="[^"]*"/android:screenOrientation="unspecified"/g' app/src/main/AndroidManifest.xml
+          fi
+
+          ICON_SRC=""
+          if [ -f icon.svg ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq librsvg2-bin imagemagick > /dev/null
+            rsvg-convert -w 1024 -h 1024 icon.svg -o /tmp/icon-base.png
+            ICON_SRC="/tmp/icon-base.png"
+          elif [ -f icon.png ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq imagemagick > /dev/null
+            ICON_SRC="icon.png"
+          fi
+
+          if [ -n "$ICON_SRC" ]; then
+            rm -rf app/src/main/res/mipmap-anydpi-v26
+            for spec in "mipmap-mdpi:48" "mipmap-hdpi:72" "mipmap-xhdpi:96" "mipmap-xxhdpi:144" "mipmap-xxxhdpi:192"; do
+              dir="app/src/main/res/${spec%%:*}"
+              size="${spec##*:}"
+              mkdir -p "$dir"
+              convert "$ICON_SRC" -resize "${size}x${size}^" -gravity center -extent "${size}x${size}" "$dir/ic_launcher.png"
+              convert "$ICON_SRC" -resize "${size}x${size}^" -gravity center -extent "${size}x${size}" "$dir/ic_launcher_round.png"
+            done
+          fi
+
+      - name: Install Android SDK 35
+        run: |
+          if [ -n "$ANDROID_HOME" ] && [ -f "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" > /dev/null 2>&1 || true
+          fi
+
+      - name: Build Native Debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: vnotebooth-native-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
