@@ -1,8 +1,25 @@
-name: Build Vnotebooth Native APK
+name: Build Vnotebooth APK & EXE
 
 on:
   workflow_dispatch:
     inputs:
+      app_name:
+        description: "Nama Aplikasi"
+        required: true
+        default: "Vnotebooth"
+      app_id:
+        description: "Package ID (format: com.nama.app)"
+        required: true
+        default: "com.vnotebooth.app"
+      target:
+        description: "Pilih output"
+        required: true
+        type: choice
+        options:
+          - all
+          - apk
+          - exe
+        default: all
       orientation:
         description: "Orientasi layar APK"
         required: true
@@ -11,39 +28,182 @@ on:
           - auto
           - portrait
           - landscape
-        default: portrait
+        default: auto
+      fullscreen:
+        description: "Aktifkan Fullscreen (sembunyikan bar sistem)"
+        required: true
+        type: boolean
+        default: true
 
 jobs:
-  build-native-apk:
+  build-apk:
+    if: inputs.target == 'all' || inputs.target == 'apk'
     runs-on: ubuntu-latest
     env:
+      APP_NAME: ${{ inputs.app_name }}
+      APP_ID: ${{ inputs.app_id }}
       ORIENTATION: ${{ inputs.orientation }}
+      FULLSCREEN: ${{ inputs.fullscreen }}
 
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
 
-      - name: Setup Java 17
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Java 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: "21"
 
-      - name: Setup Gradle 8.9
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: "8.9"
-
-      - name: Atur orientasi & ikon kustom (jika ada)
+      - name: Siapkan folder www
         run: |
-          if [ "$ORIENTATION" = "landscape" ]; then
-            sed -i 's/android:screenOrientation="[^"]*"/android:screenOrientation="sensorLandscape"/g' app/src/main/AndroidManifest.xml
-          elif [ "$ORIENTATION" = "portrait" ]; then
-            sed -i 's/android:screenOrientation="[^"]*"/android:screenOrientation="portrait"/g' app/src/main/AndroidManifest.xml
-          else
-            sed -i 's/android:screenOrientation="[^"]*"/android:screenOrientation="unspecified"/g' app/src/main/AndroidManifest.xml
+          if [ ! -f www/index.html ]; then
+            mkdir -p www
+            shopt -s dotglob nullglob
+            for item in *; do
+              case "$item" in
+                .git|.github|www|node_modules|android|package.json|package-lock.json|capacitor.config.json|icon.png|icon.svg) continue ;;
+                *) cp -r "$item" www/ ;;
+              esac
+            done
           fi
+          test -f www/index.html || { echo "Error: index.html tidak ditemukan"; exit 1; }
 
+      - name: Install Capacitor & init Android
+        run: |
+          [ -f package.json ] || npm init -y
+          npm install @capacitor/core@^7 @capacitor/cli@^7 @capacitor/android@^7
+          npx cap init "$APP_NAME" "$APP_ID" --web-dir=www
+          npx cap add android
+          npx cap sync android
+
+      - name: Atur Izin Kamera, Orientasi & Fullscreen APK
+        run: |
+          python3 - << 'EOF'
+          import os, re, glob
+
+          orientation = os.environ["ORIENTATION"]
+          fullscreen = os.environ["FULLSCREEN"].lower() == "true"
+
+          manifest_path = "android/app/src/main/AndroidManifest.xml"
+          with open(manifest_path, "r", encoding="utf-8") as f:
+              manifest = f.read()
+
+          extra_permissions = [
+              '<uses-permission android:name="android.permission.CAMERA" />',
+              '<uses-permission android:name="android.permission.RECORD_AUDIO" />',
+              '<uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />',
+              '<uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />',
+              '<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />',
+              '<uses-feature android:name="android.hardware.camera" android:required="false" />',
+              '<uses-feature android:name="android.hardware.camera.front" android:required="false" />',
+          ]
+          missing = [p for p in extra_permissions if p not in manifest]
+          if missing:
+              manifest = manifest.replace(
+                  "</manifest>",
+                  "    " + "\n    ".join(missing) + "\n</manifest>",
+                  1
+              )
+
+          if orientation in ("landscape", "portrait"):
+              ori_val = "sensorLandscape" if orientation == "landscape" else "portrait"
+              if "android:screenOrientation=" in manifest:
+                  manifest = re.sub(
+                      r'android:screenOrientation="[^"]*"',
+                      f'android:screenOrientation="{ori_val}"',
+                      manifest
+                  )
+              else:
+                  manifest = manifest.replace(
+                      'android:name=".MainActivity"',
+                      f'android:name=".MainActivity"\n            android:screenOrientation="{ori_val}"',
+                      1
+                  )
+
+          with open(manifest_path, "w", encoding="utf-8") as f:
+              f.write(manifest)
+
+          matches = glob.glob("android/app/src/main/java/**/MainActivity.java", recursive=True)
+          if not matches:
+              raise FileNotFoundError("MainActivity.java tidak ditemukan")
+          ma_path = matches[0]
+          with open(ma_path, "r", encoding="utf-8") as f:
+              code = f.read()
+
+          pkg_match = re.search(r"package\s+([^;]+);", code)
+          pkg_line = f"package {pkg_match.group(1)};" if pkg_match else ""
+
+          immersive_block = """
+              private void applyImmersiveMode() {
+                  WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+                  WindowInsetsControllerCompat controller =
+                      WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+                  if (controller != null) {
+                      controller.hide(WindowInsetsCompat.Type.systemBars());
+                      controller.setSystemBarsBehavior(
+                          WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                      );
+                  }
+              }
+          """ if fullscreen else ""
+
+          on_create_fs = "applyImmersiveMode();" if fullscreen else ""
+          on_focus_block = """
+              @Override
+              public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  if (hasFocus) {
+                      applyImmersiveMode();
+                  }
+              }
+          """ if fullscreen else ""
+
+          new_code = f"""{pkg_line}
+
+          import android.Manifest;
+          import android.content.pm.PackageManager;
+          import android.os.Bundle;
+          import androidx.core.app.ActivityCompat;
+          import androidx.core.content.ContextCompat;
+          import androidx.core.view.WindowCompat;
+          import androidx.core.view.WindowInsetsCompat;
+          import androidx.core.view.WindowInsetsControllerCompat;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {{
+              private static final int CAMERA_PERMISSION_CODE = 1001;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {{
+                  super.onCreate(savedInstanceState);
+                  {on_create_fs}
+                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+                          != PackageManager.PERMISSION_GRANTED) {{
+                      ActivityCompat.requestPermissions(
+                          this,
+                          new String[]{{ Manifest.permission.CAMERA }},
+                          CAMERA_PERMISSION_CODE
+                      );
+                  }}
+              }}
+          {on_focus_block}
+          {immersive_block}
+          }}
+          """
+          lines = [line[10:] if line.startswith(" " * 10) else line for line in new_code.splitlines()]
+          with open(ma_path, "w", encoding="utf-8") as f:
+              f.write("\n".join(lines).strip() + "\n")
+          print("Patch AndroidManifest & MainActivity selesai.")
+          EOF
+
+      - name: Terapkan icon.svg / icon.png kustom (jika ada)
+        run: |
           ICON_SRC=""
           if [ -f icon.svg ]; then
             sudo apt-get update -qq && sudo apt-get install -y -qq librsvg2-bin imagemagick > /dev/null
@@ -55,27 +215,150 @@ jobs:
           fi
 
           if [ -n "$ICON_SRC" ]; then
-            rm -rf app/src/main/res/mipmap-anydpi-v26
+            rm -rf android/app/src/main/res/mipmap-anydpi-v26
             for spec in "mipmap-mdpi:48" "mipmap-hdpi:72" "mipmap-xhdpi:96" "mipmap-xxhdpi:144" "mipmap-xxxhdpi:192"; do
-              dir="app/src/main/res/${spec%%:*}"
+              dir="android/app/src/main/res/${spec%%:*}"
               size="${spec##*:}"
               mkdir -p "$dir"
               convert "$ICON_SRC" -resize "${size}x${size}^" -gravity center -extent "${size}x${size}" "$dir/ic_launcher.png"
               convert "$ICON_SRC" -resize "${size}x${size}^" -gravity center -extent "${size}x${size}" "$dir/ic_launcher_round.png"
+              convert "$ICON_SRC" -resize "${size}x${size}^" -gravity center -extent "${size}x${size}" "$dir/ic_launcher_foreground.png"
             done
+            echo "Ikon kustom diterapkan dari $ICON_SRC."
+          else
+            echo "Tidak ada icon.svg atau icon.png, memakai ikon default."
           fi
 
-      - name: Install Android SDK 35
+      - name: Build Debug APK
         run: |
           if [ -n "$ANDROID_HOME" ] && [ -f "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
             yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" > /dev/null 2>&1 || true
           fi
-
-      - name: Build Native Debug APK
-        run: gradle assembleDebug --no-daemon
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: vnotebooth-native-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: vnotebooth-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+
+  build-exe:
+    if: inputs.target == 'all' || inputs.target == 'exe'
+    runs-on: windows-latest
+    env:
+      APP_NAME: ${{ inputs.app_name }}
+      APP_ID: ${{ inputs.app_id }}
+      FULLSCREEN: ${{ inputs.fullscreen }}
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Siapkan project Electron
+        shell: bash
+        run: |
+          mkdir -p electron-app/www
+          if [ -f www/index.html ]; then
+            cp -r www/. electron-app/www/
+          else
+            shopt -s dotglob nullglob
+            for item in *; do
+              case "$item" in
+                .git|.github|electron-app|node_modules|icon.png|icon.svg) continue ;;
+                *) cp -r "$item" electron-app/www/ ;;
+              esac
+            done
+          fi
+          test -f electron-app/www/index.html || { echo "Error: index.html tidak ditemukan"; exit 1; }
+
+          if [ -f icon.svg ]; then
+            npm install --no-save sharp
+            node -e '
+              const sharp = require("sharp");
+              (async () => {
+                await sharp("icon.svg")
+                  .resize(512, 512, { fit: "contain", background: { r: 0, g: 0, b: 0, alpha: 0 } })
+                  .png()
+                  .toFile("electron-app/icon.png");
+                console.log("icon.svg dikonversi ke electron-app/icon.png");
+              })().catch(err => {
+                console.error(err);
+                process.exit(1);
+              });
+            '
+          elif [ -f icon.png ]; then
+            cp icon.png electron-app/icon.png
+          fi
+
+          cat << 'EOF' > electron-app/main.js
+          const { app, BrowserWindow } = require("electron");
+          const path = require("path");
+          const config = require("./config.json");
+
+          function createWindow() {
+            const win = new BrowserWindow({
+              width: 1280,
+              height: 720,
+              fullscreen: config.fullscreen,
+              autoHideMenuBar: true,
+              webPreferences: {
+                nodeIntegration: false,
+                contextIsolation: true
+              }
+            });
+            win.loadFile(path.join(__dirname, "www", "index.html"));
+          }
+
+          app.whenReady().then(createWindow);
+          app.on("window-all-closed", () => {
+            if (process.platform !== "darwin") app.quit();
+          });
+          EOF
+
+          node -e '
+            const fs = require("fs");
+            const name = process.env.APP_NAME;
+            const id = process.env.APP_ID;
+            const fullscreen = process.env.FULLSCREEN === "true";
+            const hasIcon = fs.existsSync("electron-app/icon.png");
+
+            fs.writeFileSync("electron-app/config.json", JSON.stringify({ fullscreen }, null, 2));
+
+            const pkg = {
+              name: id.split(".").pop().toLowerCase().replace(/[^a-z0-9-]/g, "") || "vnotebooth",
+              version: "1.0.0",
+              description: name,
+              main: "main.js",
+              build: {
+                appId: id,
+                productName: name,
+                files: ["main.js", "config.json", "www/**/*", ...(hasIcon ? ["icon.png"] : [])],
+                win: {
+                  target: ["portable"],
+                  ...(hasIcon ? { icon: "icon.png" } : {})
+                },
+                portable: { artifactName: "${productName}.exe" }
+              }
+            };
+            fs.writeFileSync("electron-app/package.json", JSON.stringify(pkg, null, 2));
+          '
+
+      - name: Build Portable EXE
+        shell: bash
+        run: |
+          cd electron-app
+          npm install --save-dev electron electron-builder
+          npx electron-builder --win portable --x64
+
+      - name: Upload EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: vnotebooth-exe
+          path: electron-app/dist/*.exe
